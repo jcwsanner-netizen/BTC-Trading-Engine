@@ -3,8 +3,6 @@
 
 import json
 import logging
-import math
-import os
 import sqlite3
 import time
 import urllib.parse
