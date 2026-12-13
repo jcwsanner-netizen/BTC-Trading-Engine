@@ -1,4 +1,5 @@
 name: BTC Trading Engine
+slug: btc_trading_engine
 version: "0.1.1"
 slug: btc_trading_engine
 description: "BTC/EUR signal analysis and paper trading. No real orders."
@@ -16,8 +17,6 @@ homeassistant_api: false
 host_network: false
 ports:
   8099/tcp: 8099
-ports_description:
-  8099/tcp: "Read-only status API for the BTC Trading Engine integration"
 options:
   starting_balance_eur: 28.93
   poll_seconds: 300
