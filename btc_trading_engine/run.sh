@@ -1,3 +1,3 @@
-#!/usr/bin/with-contenv bashio
+#!/bin/sh
 set -e
 exec python3 /app/app.py
