@@ -14,9 +14,6 @@ watchdog: false
 hassio_api: false
 homeassistant_api: false
 host_network: false
-map:
-  - type: data
-    read_only: false
 options:
   starting_balance_eur: 28.93
   poll_seconds: 300
