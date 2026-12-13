@@ -1,5 +1,5 @@
 name: BTC Trading Engine
-version: "0.1.0"
+version: "0.1.1"
 slug: btc_trading_engine
 description: "BTC/EUR signal analysis and paper trading. No real orders."
 url: https://github.com/jcwsanner-netizen/BTC-Trading-Engine
