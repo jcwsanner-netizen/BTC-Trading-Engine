@@ -14,6 +14,10 @@ watchdog: false
 hassio_api: false
 homeassistant_api: false
 host_network: false
+ports:
+  8099/tcp: 8099
+ports_description:
+  8099/tcp: "Read-only status API for the BTC Trading Engine integration"
 options:
   starting_balance_eur: 28.93
   poll_seconds: 300
