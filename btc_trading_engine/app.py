@@ -3,8 +3,10 @@
 
 import json
 import logging
+import threading
 import sqlite3
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
@@ -14,6 +16,32 @@ OPTIONS_FILE = Path("/data/options.json")
 DB_FILE = Path("/data/trading.db")
 KRAKEN_OHLC_URL = "https://api.kraken.com/0/public/OHLC"
 LOG = logging.getLogger("btc_trading_engine")
+STATUS_FILE = Path("/data/status.json")
+LATEST_STATUS = {}
+STATUS_LOCK = threading.Lock()
+
+
+class StatusHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/api/status":
+            self.send_error(404)
+            return
+        with STATUS_LOCK:
+            payload = json.dumps(LATEST_STATUS or {"state": "starting"}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, fmt, *args):
+        LOG.debug("HTTP: " + fmt, *args)
+
+
+def start_status_server():
+    server = ThreadingHTTPServer(("0.0.0.0", 8099), StatusHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    LOG.info("Read-only status API listening on port 8099.")
 
 
 def load_options():
@@ -286,6 +314,28 @@ def run_cycle(conn, options):
     conn.commit()
     pnl = equity - float(account["initial_eur"])
     pnl_pct = (pnl / float(account["initial_eur"]) * 100.0) if account["initial_eur"] else 0
+    status = {
+        "state": "running",
+        "updated_at": utc_now(),
+        "pair": "BTC/EUR",
+        "price_eur": round(price, 2),
+        "signal": signal,
+        "reason": reason,
+        "rsi14": round(ind_4h["rsi14"], 2) if ind_4h["rsi14"] is not None else None,
+        "ema20": round(ind_4h["ema20"], 2),
+        "ema50": round(ind_4h["ema50"], 2),
+        "ema200": round(ind_4h["ema200"], 2),
+        "cash_eur": round(float(account["cash_eur"]), 2),
+        "btc": round(float(account["btc"]), 10),
+        "equity_eur": round(equity, 2),
+        "pnl_eur": round(pnl, 2),
+        "pnl_percent": round(pnl_pct, 2),
+        "paper_trading": bool(options.get("paper_trading_enabled", True)),
+    }
+    with STATUS_LOCK:
+        LATEST_STATUS.clear()
+        LATEST_STATUS.update(status)
+    STATUS_FILE.write_text(json.dumps(status, indent=2), encoding="utf-8")
     LOG.info(
         "BTC/EUR %.2f | signal=%s | RSI14=%.1f | EMA20=%.2f EMA50=%.2f EMA200=%.2f | equity=EUR %.2f | P/L=%+.2f (%+.2f%%) | %s",
         price, signal, ind_4h["rsi14"], ind_4h["ema20"], ind_4h["ema50"], ind_4h["ema200"],
@@ -300,6 +350,7 @@ def main():
     )
     LOG.info("Starting BTC Trading Engine v0.1.0 (PAPER TRADING ONLY).")
     conn = db_connect()
+    start_status_server()
     while True:
         options = load_options()
         try:
