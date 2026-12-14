@@ -1,4 +1,5 @@
 from datetime import timedelta
+import logging
 
 import aiohttp
 from homeassistant.components.sensor import SensorEntity
@@ -12,6 +13,8 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from .const import DOMAIN
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities):
@@ -30,7 +33,7 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities):
 
     coordinator = DataUpdateCoordinator(
         hass,
-        hass.logger,
+        _LOGGER,
         name="BTC Trading Engine",
         update_method=async_update_data,
         update_interval=timedelta(seconds=60),
