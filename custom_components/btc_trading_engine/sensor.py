@@ -35,6 +35,7 @@ async def async_setup_entry(hass: HomeAssistant, entry, async_add_entities):
         hass,
         _LOGGER,
         name="BTC Trading Engine",
+        config_entry=entry,
         update_method=async_update_data,
         update_interval=timedelta(seconds=60),
     )
