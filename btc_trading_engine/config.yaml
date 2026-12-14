@@ -8,7 +8,6 @@ arch:
 startup: services
 boot: auto
 init: false
-watchdog: false
 hassio_api: false
 homeassistant_api: false
 host_network: false
