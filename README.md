@@ -2,51 +2,67 @@
 
 Home Assistant OS app for BTC/EUR signal analysis and **paper trading only**.
 
-## Current version: 0.1.3 (pre-installation)
+## Current version: 0.1.5
 
-- Reads public BTC/EUR OHLC data from Kraken.
-- Checks closed 4-hour and daily candles every five minutes by default.
+- Reads public BTC/EUR market data from Kraken.
+- Analyses closed 4-hour and daily candles every five minutes by default.
 - Calculates EMA20/EMA50/EMA200, RSI14 and MACD.
-- Runs a simple long-only signal model.
-- Simulates buys and sells in a local SQLite database.
+- Simulates long-only buys and sells in a local SQLite database.
 - Models configurable simulated fees and spread.
-- Exposes a read-only local status API on port 8099 for the companion integration.
+- Exposes a read-only status API on host port 8100.
 - Does not connect to Coinmerce and cannot submit real orders.
 
-This is an experimental first version, not a validated trading strategy. The default stop-loss and take-profit values are test parameters, not proven optimal settings. Paper results do not guarantee live results.
+This is an experimental strategy, not a validated trading system. Stop-loss and take-profit values are provisional test parameters. Paper results do not guarantee live results.
 
-The configured starting balance defaults to **EUR 28.93**, the agreed starting value for this pilot. Historical results from the earlier Coinmerce position are kept separate.
+## Install from the Home Assistant App Store
 
-## Important: private repository installation
+This repository is public and has a Home Assistant app repository manifest (repository.yaml) at its root.
 
-The Home Assistant App Store cannot clone a private GitHub repository unless the Supervisor itself has suitable GitHub credentials. A GitHub token created for ChatGPT or Private HACS is **not automatically available** to the Supervisor.
+1. In Home Assistant, open **Settings → Apps**.
+2. Open the App Store menu and choose **Repositories** (wording may vary by version).
+3. Add this repository URL: https://github.com/jcwsanner-netizen/BTC-Trading-Engine
+4. Refresh the repositories/App Store.
+5. Find **BTC Trading Engine** from this repository and install it.
+6. Keep paper_trading_enabled set to true, start the app, and check its log.
 
-For this private repository, use the Home Assistant **Local apps** folder instead. This avoids making the repository public and avoids placing a GitHub token inside Home Assistant app configuration.
+Add the repository root URL above, not the btc_trading_engine subfolder URL.
 
-### Recommended installation from a Windows laptop
+## Updates
 
-1. On the Windows laptop, install Git for Windows or GitHub Desktop and sign in to GitHub.
-2. Clone the private repository `jcwsanner-netizen/BTC-Trading-Engine` to the laptop.
-3. On Home Assistant OS, install/start the official **Samba share** app if it is not already available.
-4. From Windows File Explorer, open the Home Assistant network share using the hostname or IP shown in **Settings → System → Network**.
-5. Open the `local_apps` share/folder.
-6. Copy only the repository's `btc_trading_engine` folder into `local_apps`. The resulting path must be:
-   `local_apps/btc_trading_engine/config.yaml`
-7. In Home Assistant, open **Settings → Apps → Install app**, then use the menu to check for updates. The app should appear under **Local apps**.
-8. Select **BTC Trading Engine**, install it, and keep `paper_trading_enabled` set to `true`.
-9. Start the app and inspect its log.
+When installed from this GitHub app repository, updates are managed by Home Assistant Supervisor:
 
-Do not copy the repository's `custom_components` folder into `local_apps`. That folder is the separate Home Assistant integration and belongs in HACS; it is not the app itself.
+1. A new release is committed to the main branch with an increased version value in btc_trading_engine/config.yaml.
+2. Refresh/check the App Store repositories in Home Assistant.
+3. Open BTC Trading Engine and install the offered update.
 
-### Alternative: Terminal & SSH
+The app deliberately does not download or replace its own code. Supervisor manages the app image and update lifecycle.
 
-Home Assistant's Terminal & SSH app can access the local apps directory at `/local_apps`. If Git is available in that terminal, the repository can be cloned there using an authenticated Git method. Do not paste a personal access token into chat, screenshots, YAML, or a command that will remain in shell history.
+**Local apps are different:** a folder copied into the Home Assistant local_apps directory is not linked to GitHub. Refreshing the App Store will not update that local copy. It must be updated manually or carefully migrated to the repository installation.
+
+## Important: existing installation and paper-account data
+
+The app stores its SQLite database and paper position state in its persistent /data directory. Do not uninstall the current app, delete its data, or remove its Local apps folder as part of switching installation sources until a full backup including app data has been made and verified.
+
+If the current installation is listed under Local apps, first make a Home Assistant backup that includes the app data. Then confirm the repository version is visible in the App Store. Do not run two copies of the trading engine against the same API port. The safe migration procedure depends on the current installation source and whether Supervisor preserves its data directory; verify this before removing or replacing anything.
+
+## Configured paper starting position
+
+For a fresh database, the configured initial account is:
+- Starting equity: EUR 28.93
+- Starting cash: EUR 0.00
+- Starting BTC: 0.00065007 BTC
+- Simulated opening price: EUR 44,502.90
+- Opening timestamp: 2026-12-13
+
+The simulated opening price is derived from the agreed starting position value divided by the BTC quantity. It is not the Coinmerce average purchase price (GAK). Version 0.1.5 only migrates the untouched original default cash-only account when it has no paper trades, and makes a database backup first.
 
 ## App settings
 
 | Setting | Default |
 |---|---:|
-| Starting paper balance | EUR 28.93 |
+| Starting equity | EUR 28.93 |
+| Starting cash | EUR 0.00 |
+| Starting BTC | 0.00065007 |
 | Poll interval | 300 seconds |
 | Simulated fee | 0.25% per trade |
 | Estimated spread | 0.10% per trade |
@@ -56,27 +72,14 @@ Home Assistant's Terminal & SSH app can access the local apps directory at `/loc
 
 Fees and spread are provisional assumptions and must be checked against the actual venue before any future live-trading evaluation.
 
-## Companion integration (Private HACS)
+## Companion integration (HACS)
 
-The repository also contains a custom integration in `custom_components/btc_trading_engine`. It reads the app's local, read-only HTTP status endpoint and creates Home Assistant sensors.
+The repository also contains a custom integration in custom_components/btc_trading_engine. It reads the app's local, read-only HTTP status endpoint and creates Home Assistant sensors.
 
-Install the repository as an **Integration** through Private HACS, restart Home Assistant, then add **BTC Trading Engine** under **Settings → Devices & services → Add integration**.
-
-When prompted, enter the Home Assistant host name or LAN IP address and port `8099`. The app publishes this port on the Home Assistant host. Keep it restricted to your trusted LAN with your network firewall.
+Install the separate **BTC Trading Engine Integration** repository through HACS, restart Home Assistant, then add **BTC Trading Engine** under **Settings → Devices & services → Add integration**. Configure it with the Home Assistant host LAN IP and port 8100. Keep the endpoint restricted to your trusted LAN.
 
 The endpoint is read-only and does not accept trading commands or expose exchange credentials.
 
-## Data and persistence
+## Data and architecture
 
-The app stores its SQLite database and paper position state in its persistent `/data` directory. Back up Home Assistant before installation and before major updates.
-
-## Next development steps
-
-1. Validate the strategy with a proper backtest, including fees/spread and buy-and-hold comparison.
-2. Improve signal and order simulation logic.
-3. Add a dashboard and signal notifications.
-4. Only after extensive paper testing, evaluate whether exchange connectivity is appropriate. No live trading is included in this project.
-
-## Architecture
-
-The app is isolated in its own Home Assistant container. It uses outbound HTTPS to Kraken's public market-data endpoint and exposes a read-only status endpoint to the companion integration. It does not need access to Home Assistant climate, Zigbee, MQTT, or other existing automations.
+The app stores its SQLite database and paper position state in its persistent /data directory. Back up Home Assistant before installation and major updates. The app runs in its own container, uses outbound HTTPS to Kraken public market data, and does not need access to climate, Zigbee, MQTT, or other Home Assistant automations.
