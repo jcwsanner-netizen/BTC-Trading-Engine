@@ -1,0 +1,18 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "BTC Trading Engine",
+        "description": "Vul de hostnaam of het IP-adres in van Home Assistant waarop de BTC Trading Engine-app draait, plus de API-poort.",
+        "data": {
+          "host": "Hostnaam of IP-adres",
+          "port": "API-poort"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Kan de BTC Trading Engine API niet bereiken. Controleer host, poort en of de app draait.",
+      "invalid_response": "De API reageert, maar geeft geen geldige BTC/EUR-status terug."
+    }
+  }
+}
