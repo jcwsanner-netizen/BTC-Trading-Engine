@@ -152,12 +152,18 @@ def db_connect(options):
         and conn.execute("SELECT side FROM trades ORDER BY id DESC LIMIT 1").fetchone()[0] == "SELL"
     ):
         backup_existing_state()
+        # Use the exact snapshot approved for this one-time recovery. Supervisor may
+        # retain older app options across upgrades, so do not rely on stale option values.
+        recovery_cash = 0.0
+        recovery_btc = 0.00065007
+        recovery_equity = 26.15
+        recovery_entry = 40226.44
+        recovery_opened_at = "2026-12-16T18:43:00+01:00"
         conn.execute(
             "UPDATE account SET cash_eur=?, btc=?, initial_eur=?, updated_at=? WHERE id=1",
-            (start_cash, start_btc, start_equity, utc_now()),
+            (recovery_cash, recovery_btc, recovery_equity, utc_now()),
         )
-        if start_btc > 0:
-            save_entry_price(start_entry, options.get("starting_position_opened_at") or utc_now())
+        save_entry_price(recovery_entry, recovery_opened_at)
         else:
             clear_entry_price()
         # Reset the paper measurement period; the prior automatic SELL is preserved in the backup.

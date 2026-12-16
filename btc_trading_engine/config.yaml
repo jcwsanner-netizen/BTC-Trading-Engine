@@ -33,6 +33,7 @@ schema:
   starting_position_opened_at: str
   poll_seconds: int(60,3600)
   trading_fee_percent: float(0,2)
-  estimated_spread_percent: float(0.5,30)
+  estimated_spread_percent: float(0,2)
+  stop_loss_percent: float(0.5,30)
   take_profit_percent: float(0.5,100)
   paper_trading_enabled: bool
