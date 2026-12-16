@@ -47,6 +47,10 @@ def start_status_server():
 def load_options():
     defaults = {
         "starting_balance_eur": 28.93,
+        "starting_cash_eur": 0.0,
+        "starting_btc": 0.00065007,
+        "starting_entry_price_eur": 44502.90,
+        "starting_position_opened_at": "2026-12-13T00:00:00+00:00",
         "poll_seconds": 300,
         "trading_fee_percent": 0.25,
         "estimated_spread_percent": 0.10,
@@ -67,7 +71,7 @@ def utc_now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def db_connect():
+def db_connect(options):
     DB_FILE.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(DB_FILE)
     conn.row_factory = sqlite3.Row
@@ -105,13 +109,56 @@ def db_connect():
             btc REAL
         )
     """)
+    start_equity = float(options["starting_balance_eur"])
+    start_cash = float(options.get("starting_cash_eur", 0.0))
+    start_btc = float(options.get("starting_btc", 0.0))
+    start_entry = float(options.get("starting_entry_price_eur", 0.0))
     row = conn.execute("SELECT * FROM account WHERE id=1").fetchone()
+
+    def backup_existing_state():
+        import shutil
+        backup_dir = Path("/data/backups")
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_conn = sqlite3.connect(backup_dir / f"trading-before-btc-seed-{stamp}.db")
+        try:
+            conn.backup(backup_conn)
+        finally:
+            backup_conn.close()
+        position_file = Path("/data/position.json")
+        if position_file.exists():
+            shutil.copy2(position_file, backup_dir / f"position-before-btc-seed-{stamp}.json")
+        LOG.warning("Paper-account backup created in %s", backup_dir)
+
+    if start_btc > 0 and start_entry <= 0:
+        raise RuntimeError("starting_entry_price_eur must be positive when starting_btc is configured")
+
     if row is None:
-        start = float(load_options()["starting_balance_eur"])
         conn.execute(
-            "INSERT INTO account(id,cash_eur,btc,initial_eur,updated_at) VALUES(1,?,0,?,?)",
-            (start, start, utc_now()),
+            "INSERT INTO account(id,cash_eur,btc,initial_eur,updated_at) VALUES(1,?,?,?,?)",
+            (start_cash, start_btc, start_equity, utc_now()),
         )
+        if start_btc > 0:
+            save_entry_price(start_entry, options.get("starting_position_opened_at") or utc_now())
+        LOG.info("Initialized paper account with %.8f BTC and EUR %.2f cash.", start_btc, start_cash)
+    elif (
+        abs(float(row["cash_eur"]) - start_equity) < 0.000001
+        and abs(float(row["btc"])) < 0.0000000001
+        and abs(float(row["initial_eur"]) - start_equity) < 0.000001
+        and conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 0
+    ):
+        backup_existing_state()
+        conn.execute(
+            "UPDATE account SET cash_eur=?, btc=?, initial_eur=?, updated_at=? WHERE id=1",
+            (start_cash, start_btc, start_equity, utc_now()),
+        )
+        if start_btc > 0:
+            save_entry_price(start_entry, options.get("starting_position_opened_at") or utc_now())
+        else:
+            clear_entry_price()
+        # Prior snapshots represented an all-cash test account and are not valid for this BTC opening position.
+        conn.execute("DELETE FROM snapshots")
+        LOG.warning("Migrated untouched default paper account to configured BTC opening position.")
     conn.commit()
     return conn
 
@@ -240,9 +287,9 @@ def account_entry_price():
         return 0.0
 
 
-def save_entry_price(price):
+def save_entry_price(price, opened_at=None):
     Path("/data/position.json").write_text(
-        json.dumps({"entry_price": price, "opened_at": utc_now()}, indent=2),
+        json.dumps({"entry_price": price, "opened_at": opened_at or utc_now()}, indent=2),
         encoding="utf-8",
     )
 
@@ -349,7 +396,8 @@ def main():
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     LOG.info("Starting BTC Trading Engine v0.1.0 (PAPER TRADING ONLY).")
-    conn = db_connect()
+    options = load_options()
+    conn = db_connect(options)
     start_status_server()
     while True:
         options = load_options()
