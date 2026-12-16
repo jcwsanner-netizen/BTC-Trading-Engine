@@ -164,14 +164,12 @@ def db_connect(options):
             (recovery_cash, recovery_btc, recovery_equity, utc_now()),
         )
         save_entry_price(recovery_entry, recovery_opened_at)
-        else:
-            clear_entry_price()
         # Reset the paper measurement period; the prior automatic SELL is preserved in the backup.
         conn.execute("DELETE FROM trades")
         conn.execute("DELETE FROM snapshots")
         LOG.warning(
             "Reset paper account from the version 0.1.5 initial stop-loss to the new Coinmerce snapshot: %.8f BTC, EUR %.2f equity.",
-            start_btc, start_equity
+            recovery_btc, recovery_equity
         )
     elif (
         abs(float(row["cash_eur"]) - start_equity) < 0.000001
