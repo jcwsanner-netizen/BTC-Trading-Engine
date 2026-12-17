@@ -390,23 +390,38 @@ def run_cycle(conn, options):
     conn.commit()
     pnl = equity - float(account["initial_eur"])
     pnl_pct = (pnl / float(account["initial_eur"]) * 100.0) if account["initial_eur"] else 0
+    daily_trend_ok = ind_1d["close"] > ind_1d["ema200"] and ind_1d["ema50"] > ind_1d["ema200"]
+    four_hour_momentum_ok = (
+        ind_4h["ema20"] > ind_4h["ema50"]
+        and ind_4h["macd_signal"] is not None
+        and ind_4h["macd"] > ind_4h["macd_signal"]
+        and ind_4h["rsi14"] is not None
+        and 50 <= ind_4h["rsi14"] <= 68
+    )
+    last_trade = conn.execute("SELECT timestamp,side,price,btc,fee_eur,reason FROM trades ORDER BY id DESC LIMIT 1").fetchone()
+    last_signal = conn.execute("SELECT timestamp,signal,reason FROM snapshots WHERE signal IN ('BUY','SELL') ORDER BY id DESC LIMIT 1").fetchone()
     status = {
-        "state": "running",
-        "updated_at": utc_now(),
-        "pair": "BTC/EUR",
-        "price_eur": round(price, 2),
-        "signal": signal,
-        "reason": reason,
-        "rsi14": round(ind_4h["rsi14"], 2) if ind_4h["rsi14"] is not None else None,
-        "ema20": round(ind_4h["ema20"], 2),
-        "ema50": round(ind_4h["ema50"], 2),
-        "ema200": round(ind_4h["ema200"], 2),
-        "cash_eur": round(float(account["cash_eur"]), 2),
-        "btc": round(float(account["btc"]), 10),
-        "equity_eur": round(equity, 2),
-        "pnl_eur": round(pnl, 2),
-        "pnl_percent": round(pnl_pct, 2),
+        "state": "running", "updated_at": utc_now(), "last_analysis_at": utc_now(),
+        "pair": "BTC/EUR", "price_eur": round(price, 2), "signal": signal, "reason": reason,
+        "signal_filters": {"daily_trend_ok": bool(daily_trend_ok), "four_hour_momentum_ok": bool(four_hour_momentum_ok),
+                           "has_cash_for_buy": float(account["cash_eur"]) > 1, "has_btc_for_sell": float(account["btc"]) > 0},
+        "four_hour": {"close": round(ind_4h["close"], 2), "ema20": round(ind_4h["ema20"], 2),
+                      "ema50": round(ind_4h["ema50"], 2), "ema200": round(ind_4h["ema200"], 2),
+                      "rsi14": round(ind_4h["rsi14"], 2) if ind_4h["rsi14"] is not None else None,
+                      "macd": round(ind_4h["macd"], 4),
+                      "macd_signal": round(ind_4h["macd_signal"], 4) if ind_4h["macd_signal"] is not None else None},
+        "daily": {"close": round(ind_1d["close"], 2), "ema50": round(ind_1d["ema50"], 2),
+                  "ema200": round(ind_1d["ema200"], 2), "trend_ok": bool(daily_trend_ok)},
+        "last_signal_at": last_signal["timestamp"] if last_signal else None,
+        "last_signal": last_signal["signal"] if last_signal else None,
+        "last_signal_reason": last_signal["reason"] if last_signal else None,
+        "last_trade": dict(last_trade) if last_trade else None,
+        "cash_eur": round(float(account["cash_eur"]), 2), "btc": round(float(account["btc"]), 10),
+        "equity_eur": round(equity, 2), "pnl_eur": round(pnl, 2), "pnl_percent": round(pnl_pct, 2),
         "paper_trading": bool(options.get("paper_trading_enabled", True)),
+        "poll_seconds": max(60, int(options.get("poll_seconds", 300))),
+        "closed_4h_candle_at": datetime.fromtimestamp(candles_4h[-1]["time"], timezone.utc).isoformat(),
+        "closed_daily_candle_at": datetime.fromtimestamp(candles_1d[-1]["time"], timezone.utc).isoformat(),
     }
     with STATUS_LOCK:
         LATEST_STATUS.clear()
@@ -424,7 +439,7 @@ def main():
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    LOG.info("Starting BTC Trading Engine v0.1.6 (PAPER TRADING ONLY).")
+    LOG.info("Starting BTC Trading Engine v0.1.7 (PAPER TRADING ONLY).")
     options = load_options()
     conn = db_connect(options)
     start_status_server()
