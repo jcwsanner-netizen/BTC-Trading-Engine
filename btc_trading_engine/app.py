@@ -19,6 +19,9 @@ LOG = logging.getLogger("btc_trading_engine")
 STATUS_FILE = Path("/data/status.json")
 LATEST_STATUS = {}
 STATUS_LOCK = threading.Lock()
+FOUR_HOUR_INTERVAL_MINUTES = 240
+DAILY_INTERVAL_MINUTES = 1440
+MIN_CANDLES = 200
 
 
 class StatusHandler(BaseHTTPRequestHandler):
@@ -42,6 +45,38 @@ def start_status_server():
     server = ThreadingHTTPServer(("0.0.0.0", 8099), StatusHandler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     LOG.info("Read-only status API listening on port 8099.")
+
+
+def candle_close_timestamp(candle, interval_minutes):
+    """Return the UTC close timestamp for a candle whose time is its open time."""
+    return int(candle["time"]) + interval_minutes * 60
+
+
+def validate_candles(candles, interval_minutes):
+    """Validate a Kraken OHLC response after removing its open candle."""
+    if len(candles) < MIN_CANDLES:
+        raise RuntimeError(
+            f"Not enough closed candles for EMA200: {len(candles)}/{MIN_CANDLES}"
+        )
+    timestamps = [candle["time"] for candle in candles]
+    if len(set(timestamps)) != len(timestamps):
+        raise RuntimeError("Kraken returned duplicate candle timestamps")
+    if any(current <= previous for previous, current in zip(timestamps, timestamps[1:])):
+        raise RuntimeError("Kraken returned candles out of chronological order")
+    expected_step = interval_minutes * 60
+    if any(
+        current - previous != expected_step
+        for previous, current in zip(timestamps, timestamps[1:])
+    ):
+        raise RuntimeError("Kraken returned a missing or misaligned candle")
+    close_timestamp = candle_close_timestamp(candles[-1], interval_minutes)
+    age_seconds = time.time() - close_timestamp
+    if age_seconds < -300:
+        raise RuntimeError("Kraken returned a candle from the future")
+    if age_seconds > expected_step * 2 + 300:
+        raise RuntimeError(
+            f"Latest closed candle is stale: {int(age_seconds)} seconds old"
+        )
 
 
 def load_options():
@@ -205,10 +240,12 @@ def fetch_ohlc(interval):
     result = payload["result"]
     pair_key = next(key for key in result if key != "last")
     candles = result[pair_key]
+    if not candles:
+        raise RuntimeError("Kraken returned no candles")
     # Kraken includes the currently forming candle as its final row; exclude it.
     if len(candles) > 1:
         candles = candles[:-1]
-    return [
+    parsed = [
         {
             "time": int(row[0]),
             "open": float(row[1]),
@@ -219,6 +256,8 @@ def fetch_ohlc(interval):
         }
         for row in candles
     ]
+    validate_candles(parsed, interval)
+    return parsed
 
 
 def ema(values, period):
@@ -276,15 +315,14 @@ def indicators(candles):
 
 
 def decide(four_hour, daily, account, options, last_candle_time):
-    price = four_hour["close"]
-    position = float(account["btc"])
+    filters = evaluate_filters(four_hour, daily, account)
+    position = filters["has_btc_for_sell"]
     cash = float(account["cash_eur"])
-    fee = float(options["trading_fee_percent"]) / 100.0
-    spread = float(options["estimated_spread_percent"]) / 100.0
     stop = float(options["stop_loss_percent"]) / 100.0
     target = float(options["take_profit_percent"]) / 100.0
 
-    if position > 0:
+    if position:
+        price = four_hour["close"]
         entry = account_entry_price()
         # The entry price is stored separately in the state file.
         if entry and price <= entry * (1.0 - stop):
@@ -295,17 +333,97 @@ def decide(four_hour, daily, account, options, last_candle_time):
             return "SELL", "4-uurs momentum/trend is neerwaarts gedraaid."
         return "HOLD", "Positie open; geen verkoopsignaal."
 
-    trend_ok = daily["close"] > daily["ema200"] and daily["ema50"] > daily["ema200"]
-    momentum_ok = (
-        four_hour["ema20"] > four_hour["ema50"]
-        and four_hour["macd_signal"] is not None
-        and four_hour["macd"] > four_hour["macd_signal"]
-        and four_hour["rsi14"] is not None
-        and 50 <= four_hour["rsi14"] <= 68
-    )
-    if trend_ok and momentum_ok and cash > 1:
+    if filters["daily_trend_ok"] and filters["four_hour_momentum_ok"] and cash > 1:
         return "BUY", "Dagtrend positief en 4-uurs momentum bevestigd."
+    if cash <= 1:
+        return "HOLD", "Onvoldoende cash beschikbaar voor een paper BUY."
     return "HOLD", "Geen volledige combinatie van trend- en momentumfilters."
+
+
+def evaluate_filters(four_hour, daily, account):
+    """Return every strategy predicate used to decide whether to trade."""
+    rsi_value = four_hour.get("rsi14")
+    macd_signal = four_hour.get("macd_signal")
+    filters = {
+        "daily_close_above_ema200": daily["close"] > daily["ema200"],
+        "daily_ema50_above_ema200": daily["ema50"] > daily["ema200"],
+        "ema20_above_ema50": four_hour["ema20"] > four_hour["ema50"],
+        "macd_above_signal": (
+            macd_signal is not None and four_hour["macd"] > macd_signal
+        ),
+        "rsi_in_buy_range": rsi_value is not None and 50 <= rsi_value <= 68,
+        "has_cash_for_buy": float(account["cash_eur"]) > 1,
+        "has_btc_for_sell": float(account["btc"]) > 0,
+    }
+    filters["daily_trend_ok"] = (
+        filters["daily_close_above_ema200"]
+        and filters["daily_ema50_above_ema200"]
+    )
+    filters["four_hour_momentum_ok"] = (
+        filters["ema20_above_ema50"]
+        and filters["macd_above_signal"]
+        and filters["rsi_in_buy_range"]
+    )
+    return filters
+
+
+def filter_diagnostics(filters, signal, decision_reason):
+    """Build stable, structured explanations without changing strategy rules."""
+    failed = []
+    labels = {
+        "daily_close_above_ema200": "Dagkoers boven EMA200",
+        "daily_ema50_above_ema200": "Dag EMA50 boven EMA200",
+        "ema20_above_ema50": "4-uurs EMA20 boven EMA50",
+        "macd_above_signal": "MACD boven signaallijn",
+        "rsi_in_buy_range": "RSI binnen koopbereik",
+        "has_cash_for_buy": "Cash beschikbaar",
+        "has_btc_for_sell": "BTC beschikbaar",
+    }
+    for key, label in labels.items():
+        if not filters[key]:
+            failed.append({"key": key, "label": label})
+    if signal == "BUY":
+        reason_code = "buy_confirmed"
+    elif signal == "SELL":
+        reason_code = "sell_confirmed"
+    elif decision_reason == "Positie open; geen verkoopsignaal.":
+        reason_code = "hold_position_open"
+        failed = []
+    elif not filters["has_cash_for_buy"] and not filters["has_btc_for_sell"]:
+        reason_code = "hold_no_cash_or_btc"
+    elif not filters["has_cash_for_buy"]:
+        reason_code = "hold_insufficient_cash"
+    else:
+        reason_code = "hold_strategy_filters"
+    return {
+        "reason_code": reason_code,
+        "failed_filters": failed,
+        "all_filters": filters,
+    }
+
+
+def mark_analysis_error(exc):
+    """Keep the last result available while explicitly marking it stale/invalid."""
+    now = utc_now()
+    with STATUS_LOCK:
+        LATEST_STATUS["state"] = "degraded"
+        LATEST_STATUS["engine_status"] = "degraded"
+        LATEST_STATUS["data_valid"] = False
+        LATEST_STATUS["last_error"] = str(exc)
+        LATEST_STATUS["last_error_at"] = now
+        LATEST_STATUS["last_attempted_analysis_at"] = now
+        if LATEST_STATUS.get("last_successful_analysis_at"):
+            try:
+                successful_at = datetime.fromisoformat(
+                    LATEST_STATUS["last_successful_analysis_at"]
+                )
+                LATEST_STATUS["data_age_seconds"] = max(
+                    0, int((datetime.now(timezone.utc) - successful_at).total_seconds())
+                )
+            except ValueError:
+                pass
+        STATUS_FILE.write_text(json.dumps(LATEST_STATUS, indent=2), encoding="utf-8")
+    LOG.error("Analysis status degraded; previous result is stale: %s", exc)
 
 
 def account_entry_price():
@@ -370,12 +488,14 @@ def execute_paper_trade(conn, side, price, reason, options):
 
 
 def run_cycle(conn, options):
-    candles_4h = fetch_ohlc(240)
-    candles_1d = fetch_ohlc(1440)
+    candles_4h = fetch_ohlc(FOUR_HOUR_INTERVAL_MINUTES)
+    candles_1d = fetch_ohlc(DAILY_INTERVAL_MINUTES)
     ind_4h = indicators(candles_4h)
     ind_1d = indicators(candles_1d)
     account = conn.execute("SELECT * FROM account WHERE id=1").fetchone()
     signal, reason = decide(ind_4h, ind_1d, account, options, candles_4h[-1]["time"])
+    filters = evaluate_filters(ind_4h, ind_1d, account)
+    diagnostics = filter_diagnostics(filters, signal, reason)
     price = ind_4h["close"]
 
     if options.get("paper_trading_enabled", True) and signal in ("BUY", "SELL"):
@@ -390,28 +510,35 @@ def run_cycle(conn, options):
     conn.commit()
     pnl = equity - float(account["initial_eur"])
     pnl_pct = (pnl / float(account["initial_eur"]) * 100.0) if account["initial_eur"] else 0
-    daily_trend_ok = ind_1d["close"] > ind_1d["ema200"] and ind_1d["ema50"] > ind_1d["ema200"]
-    four_hour_momentum_ok = (
-        ind_4h["ema20"] > ind_4h["ema50"]
-        and ind_4h["macd_signal"] is not None
-        and ind_4h["macd"] > ind_4h["macd_signal"]
-        and ind_4h["rsi14"] is not None
-        and 50 <= ind_4h["rsi14"] <= 68
-    )
     last_trade = conn.execute("SELECT timestamp,side,price,btc,fee_eur,reason FROM trades ORDER BY id DESC LIMIT 1").fetchone()
     last_signal = conn.execute("SELECT timestamp,signal,reason FROM snapshots WHERE signal IN ('BUY','SELL') ORDER BY id DESC LIMIT 1").fetchone()
+    now = utc_now()
+    close_4h = candle_close_timestamp(candles_4h[-1], FOUR_HOUR_INTERVAL_MINUTES)
+    close_daily = candle_close_timestamp(candles_1d[-1], DAILY_INTERVAL_MINUTES)
+    oldest_close = min(close_4h, close_daily)
+    data_age_seconds = max(0, int(time.time() - oldest_close))
     status = {
-        "state": "running", "updated_at": utc_now(), "last_analysis_at": utc_now(),
+        "state": "running", "engine_status": "running", "updated_at": now,
+        "last_analysis_at": now, "last_successful_analysis_at": now,
+        "last_attempted_analysis_at": now, "last_error": None,
+        "last_error_at": None, "data_valid": True,
+        "data_age_seconds": data_age_seconds,
         "pair": "BTC/EUR", "price_eur": round(price, 2), "signal": signal, "reason": reason,
-        "signal_filters": {"daily_trend_ok": bool(daily_trend_ok), "four_hour_momentum_ok": bool(four_hour_momentum_ok),
-                           "has_cash_for_buy": float(account["cash_eur"]) > 1, "has_btc_for_sell": float(account["btc"]) > 0},
+        "signal_filters": {
+            "daily_trend_ok": filters["daily_trend_ok"],
+            "four_hour_momentum_ok": filters["four_hour_momentum_ok"],
+            "has_cash_for_buy": filters["has_cash_for_buy"],
+            "has_btc_for_sell": filters["has_btc_for_sell"],
+        },
+        "filter_diagnostics": diagnostics,
         "four_hour": {"close": round(ind_4h["close"], 2), "ema20": round(ind_4h["ema20"], 2),
                       "ema50": round(ind_4h["ema50"], 2), "ema200": round(ind_4h["ema200"], 2),
                       "rsi14": round(ind_4h["rsi14"], 2) if ind_4h["rsi14"] is not None else None,
                       "macd": round(ind_4h["macd"], 4),
                       "macd_signal": round(ind_4h["macd_signal"], 4) if ind_4h["macd_signal"] is not None else None},
         "daily": {"close": round(ind_1d["close"], 2), "ema50": round(ind_1d["ema50"], 2),
-                  "ema200": round(ind_1d["ema200"], 2), "trend_ok": bool(daily_trend_ok)},
+                  "ema200": round(ind_1d["ema200"], 2),
+                  "trend_ok": bool(filters["daily_trend_ok"])},
         "last_signal_at": last_signal["timestamp"] if last_signal else None,
         "last_signal": last_signal["signal"] if last_signal else None,
         "last_signal_reason": last_signal["reason"] if last_signal else None,
@@ -420,6 +547,19 @@ def run_cycle(conn, options):
         "equity_eur": round(equity, 2), "pnl_eur": round(pnl, 2), "pnl_percent": round(pnl_pct, 2),
         "paper_trading": bool(options.get("paper_trading_enabled", True)),
         "poll_seconds": max(60, int(options.get("poll_seconds", 300))),
+        "closed_4h_candle_opened_at": datetime.fromtimestamp(
+            candles_4h[-1]["time"], timezone.utc
+        ).isoformat(),
+        "closed_daily_candle_opened_at": datetime.fromtimestamp(
+            candles_1d[-1]["time"], timezone.utc
+        ).isoformat(),
+        "closed_4h_candle_closed_at": datetime.fromtimestamp(
+            close_4h, timezone.utc
+        ).isoformat(),
+        "closed_daily_candle_closed_at": datetime.fromtimestamp(
+            close_daily, timezone.utc
+        ).isoformat(),
+        # Backward-compatible names retain their historical open-time meaning.
         "closed_4h_candle_at": datetime.fromtimestamp(candles_4h[-1]["time"], timezone.utc).isoformat(),
         "closed_daily_candle_at": datetime.fromtimestamp(candles_1d[-1]["time"], timezone.utc).isoformat(),
     }
@@ -428,9 +568,20 @@ def run_cycle(conn, options):
         LATEST_STATUS.update(status)
     STATUS_FILE.write_text(json.dumps(status, indent=2), encoding="utf-8")
     LOG.info(
-        "BTC/EUR %.2f | signal=%s | RSI14=%.1f | EMA20=%.2f EMA50=%.2f EMA200=%.2f | equity=EUR %.2f | P/L=%+.2f (%+.2f%%) | %s",
-        price, signal, ind_4h["rsi14"], ind_4h["ema20"], ind_4h["ema50"], ind_4h["ema200"],
-        equity, pnl, pnl_pct, reason,
+        "BTC/EUR %.2f | candles=%s/%s | signal=%s | filters=%s | RSI14=%.1f | EMA20=%.2f EMA50=%.2f EMA200=%.2f | equity=EUR %.2f | P/L=%+.2f (%+.2f%%) | %s",
+        price,
+        status["closed_4h_candle_closed_at"],
+        status["closed_daily_candle_closed_at"],
+        signal,
+        diagnostics["all_filters"],
+        ind_4h["rsi14"],
+        ind_4h["ema20"],
+        ind_4h["ema50"],
+        ind_4h["ema200"],
+        equity,
+        pnl,
+        pnl_pct,
+        reason,
     )
 
 
@@ -439,7 +590,7 @@ def main():
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    LOG.info("Starting BTC Trading Engine v0.1.7 (PAPER TRADING ONLY).")
+    LOG.info("Starting BTC Trading Engine v0.1.8 (PAPER TRADING ONLY).")
     options = load_options()
     conn = db_connect(options)
     start_status_server()
@@ -449,6 +600,7 @@ def main():
             run_cycle(conn, options)
         except Exception as exc:
             LOG.exception("Analysis cycle failed: %s", exc)
+            mark_analysis_error(exc)
         delay = max(60, int(options.get("poll_seconds", 300)))
         time.sleep(delay)
 

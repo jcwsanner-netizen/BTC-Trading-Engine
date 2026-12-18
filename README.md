@@ -2,11 +2,17 @@
 
 Home Assistant OS app for BTC/EUR signal analysis and **paper trading only**.
 
-## Current version: 0.1.6
+## Current version: 0.1.8
 
 Kraken public BTC/EUR market data, 4-hour and daily closed candles, EMA20/EMA50/EMA200, RSI14 and MACD. Long-only paper trading with simulated fees and spread. Read-only status API on host port 8100. No Coinmerce connection and no real orders.
 
 Experimental strategy; parameters are not validated and paper results do not guarantee live results.
+
+The status API also exposes structured filter diagnostics, candle open/close
+timestamps, data validity, data age, and a degraded status with the last
+analysis error when a cycle cannot be completed. Existing `closed_*_candle_at`
+fields remain as candle-open timestamps for compatibility; use the corresponding
+`*_closed_at` fields for actual close times.
 
 ## Install and update
 
