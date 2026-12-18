@@ -1,5 +1,5 @@
 name: BTC Trading Engine
-version: "0.1.8"
+version: "0.2.0"
 slug: btc_trading_engine
 description: "BTC/EUR signal analysis and paper trading. No real orders."
 url: https://github.com/jcwsanner-netizen/BTC-Trading-Engine
@@ -14,11 +14,12 @@ host_network: false
 ports:
   8099/tcp: 8100
 options:
-  starting_balance_eur: 26.15
-  starting_cash_eur: 0.0
-  starting_btc: 0.00065007
-  starting_entry_price_eur: 40226.44
-  starting_position_opened_at: "2026-12-16T18:43:00+01:00"
+  starting_balance_eur: 100.0
+  starting_cash_eur: 100.0
+  starting_btc: 0.0
+  starting_entry_price_eur: 0.0
+  starting_position_opened_at: ""
+  portfolio_reset_id: "regime-long-cash-eur100-v1"
   poll_seconds: 300
   trading_fee_percent: 0.25
   estimated_spread_percent: 0.10
@@ -31,6 +32,7 @@ schema:
   starting_btc: float(0,10)
   starting_entry_price_eur: float(0,10000000)
   starting_position_opened_at: str
+  portfolio_reset_id: str
   poll_seconds: int(60,3600)
   trading_fee_percent: float(0,2)
   estimated_spread_percent: float(0,2)

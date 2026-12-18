@@ -2,9 +2,9 @@
 
 Home Assistant OS app for BTC/EUR signal analysis and **paper trading only**.
 
-## Current version: 0.1.8
+## Current version: 0.2.0
 
-Kraken public BTC/EUR market data, 4-hour and daily closed candles, EMA20/EMA50/EMA200, RSI14 and MACD. Long-only paper trading with simulated fees and spread. Read-only status API on host port 8100. No Coinmerce connection and no real orders.
+Kraken public BTC/EUR market data, 4-hour and daily closed candles, EMA20/EMA50/EMA200, RSI14 and MACD. Regime-dependent long/cash paper trading with simulated fees and spread. Read-only status API on host port 8100. No Coinmerce connection and no real orders.
 
 Experimental strategy; parameters are not validated and paper results do not guarantee live results.
 
@@ -14,6 +14,21 @@ analysis error when a cycle cannot be completed. Existing `closed_*_candle_at`
 fields remain as candle-open timestamps for compatibility; use the corresponding
 `*_closed_at` fields for actual close times.
 
+## Regime strategy
+
+- **Bullish:** daily close and EMA50 are above EMA200, with 4-hour EMA20 above
+  EMA50 and MACD above its signal. A BUY additionally requires RSI14 between
+  45 and 70.
+- **Bearish:** daily close and EMA50 are below EMA200, or the daily trend is
+  below EMA200 with confirmed 4-hour downside momentum. No new long is opened.
+- **Neutral:** all other conditions. The engine stays in cash and avoids
+  trading noise.
+
+An open long exits on the existing 4% stop-loss, 8% take-profit, a bearish
+regime, or confirmed 4-hour momentum reversal. There are no shorts or leverage.
+Version 0.2.0 performs the approved one-time reset to a €100 cash-only paper
+portfolio, records a reset marker in SQLite, and never reseeds it on restart.
+
 ## Install and update
 
 Add this public repository in Home Assistant under **Settings → Apps → App Store menu → Repositories**:
@@ -21,23 +36,13 @@ https://github.com/jcwsanner-netizen/BTC-Trading-Engine
 
 Supervisor manages updates. Refresh the repository and install the offered app version. A Local apps copy is not linked to GitHub.
 
-## Paper starting position (0.1.6)
+## Paper portfolio
 
-New measurement period from the Coinmerce snapshot supplied on 2026-12-16:
-- BTC: 0.00065007
-- Cash: EUR 0.00
-- Starting equity: EUR 26.15
-- Reference price: EUR 40,226.44 per BTC (EUR 26.15 divided by 0.00065007 BTC)
-- Stop-loss: 4%; take-profit: 8%
-- Paper trading enabled
-
-The Coinmerce GAK of EUR 81,687.03 is historical acquisition-cost information and is not used as the new strategy reference price.
-
-### Safe migration from 0.1.5
-
-Version 0.1.5 immediately simulated a stop-loss sale after seeding the BTC position. Version 0.1.6 recognizes only that specific recovery state: approximately EUR 25.96 cash, zero BTC, EUR 28.93 initial equity, and exactly one SELL trade. It backs up the SQLite database and position file before resetting the active paper account to the new Coinmerce snapshot. The previous simulated sale remains in the backup; it is removed from the active measurement period. This one-time recovery uses the approved snapshot values directly, even if Supervisor retains older app options.
-
-Other accounts are not automatically reset.
+The approved 0.2.0 measurement period starts with €100.00 cash, 0 BTC, no
+open position, no trades, and paper trading enabled. The one-time migration
+backs up the previous SQLite database and position file under `/data/backups`,
+deletes the active simulated trades/snapshots, and stores a reset marker so
+restarts cannot add another €100.
 
 ## Companion HACS integration
 

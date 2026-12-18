@@ -40,7 +40,7 @@ class EngineTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "missing"):
             app.validate_candles(data, 240)
 
-    def test_indicators_and_strategy_filters(self):
+    def test_indicators_and_regime_filters(self):
         data = candles(240)
         result = app.indicators(data)
         self.assertIsNotNone(result["ema200"])
@@ -58,12 +58,82 @@ class EngineTests(unittest.TestCase):
             {"close": 120, "ema50": 110, "ema200": 100},
             {"cash_eur": 100, "btc": 0},
         )
-        self.assertTrue(filters["daily_trend_ok"])
-        self.assertTrue(filters["four_hour_momentum_ok"])
+        self.assertEqual(filters["regime"], "bullish")
+        self.assertTrue(filters["entry_confirmed"])
         diagnostics = app.filter_diagnostics(
-            filters, "BUY", "Dagtrend positief en 4-uurs momentum bevestigd."
+            filters, "BUY", "BUY bevestigd"
         )
         self.assertEqual(diagnostics["reason_code"], "buy_confirmed")
+
+    def test_bearish_regime_blocks_buy(self):
+        four_hour = {
+            "close": 80, "ema20": 90, "ema50": 100, "ema200": 110,
+            "rsi14": 35, "macd": -2, "macd_signal": -1,
+        }
+        daily = {"close": 90, "ema50": 100, "ema200": 110}
+        filters = app.evaluate_filters(four_hour, daily, {"cash_eur": 100, "btc": 0})
+        self.assertEqual(filters["regime"], "bearish")
+        signal, reason = app.decide(
+            four_hour, daily, {"cash_eur": 100, "btc": 0},
+            {"stop_loss_percent": 4, "take_profit_percent": 8},
+        )
+        self.assertEqual(signal, "HOLD")
+        self.assertIn("geen nieuwe long", reason)
+
+    def test_neutral_regime_blocks_buy(self):
+        four_hour = {
+            "close": 105, "ema20": 101, "ema50": 100, "ema200": 99,
+            "rsi14": 55, "macd": 1, "macd_signal": 0.5,
+        }
+        daily = {"close": 100, "ema50": 99, "ema200": 100}
+        filters = app.evaluate_filters(four_hour, daily, {"cash_eur": 100, "btc": 0})
+        self.assertEqual(filters["regime"], "neutral")
+        signal, reason = app.decide(
+            four_hour, daily, {"cash_eur": 100, "btc": 0},
+            {"stop_loss_percent": 4, "take_profit_percent": 8},
+        )
+        self.assertEqual(signal, "HOLD")
+        self.assertIn("regime neutraal", reason)
+
+    def test_regime_change_sells_open_position(self):
+        old_entry = app.account_entry_price
+        app.account_entry_price = lambda: 100.0
+        try:
+            signal, reason = app.decide(
+                {"close": 90, "ema20": 90, "ema50": 100, "ema200": 110,
+                 "rsi14": 35, "macd": -2, "macd_signal": -1},
+                {"close": 90, "ema50": 100, "ema200": 110},
+                {"cash_eur": 0, "btc": 1},
+                {"stop_loss_percent": 4, "take_profit_percent": 8},
+            )
+        finally:
+            app.account_entry_price = old_entry
+        self.assertEqual(signal, "SELL")
+        self.assertIn("stop-loss", reason)
+
+    def test_portfolio_reset_is_one_time_and_starts_at_100(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            old_db = app.DB_FILE
+            old_position = Path("/data/position.json")
+            app.DB_FILE = root / "trading.db"
+            try:
+                options = {
+                    "starting_balance_eur": 100, "starting_cash_eur": 100,
+                    "starting_btc": 0, "starting_entry_price_eur": 0,
+                    "portfolio_reset_id": "test-reset-v1",
+                }
+                conn = app.db_connect(options)
+                self.assertEqual(tuple(conn.execute(
+                    "SELECT cash_eur, btc, initial_eur FROM account"
+                ).fetchone()), (100.0, 0.0, 100.0))
+                conn.close()
+                conn = app.db_connect(options)
+                self.assertEqual(conn.execute(
+                    "SELECT COUNT(*) FROM metadata WHERE key='portfolio_reset_id'"
+                ).fetchone()[0], 1)
+            finally:
+                app.DB_FILE = old_db
 
     def test_paper_buy_sell_and_duplicate_buy_guard(self):
         with tempfile.TemporaryDirectory() as directory:

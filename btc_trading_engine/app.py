@@ -22,6 +22,7 @@ STATUS_LOCK = threading.Lock()
 FOUR_HOUR_INTERVAL_MINUTES = 240
 DAILY_INTERVAL_MINUTES = 1440
 MIN_CANDLES = 200
+PORTFOLIO_RESET_ID = "regime-long-cash-eur100-v1"
 
 
 class StatusHandler(BaseHTTPRequestHandler):
@@ -81,11 +82,12 @@ def validate_candles(candles, interval_minutes):
 
 def load_options():
     defaults = {
-        "starting_balance_eur": 28.93,
-        "starting_cash_eur": 0.0,
-        "starting_btc": 0.00065007,
-        "starting_entry_price_eur": 44502.90,
-        "starting_position_opened_at": "2026-12-13T00:00:00+00:00",
+        "starting_balance_eur": 100.0,
+        "starting_cash_eur": 100.0,
+        "starting_btc": 0.0,
+        "starting_entry_price_eur": 0.0,
+        "starting_position_opened_at": "",
+        "portfolio_reset_id": PORTFOLIO_RESET_ID,
         "poll_seconds": 300,
         "trading_fee_percent": 0.25,
         "estimated_spread_percent": 0.10,
@@ -144,10 +146,21 @@ def db_connect(options):
             btc REAL
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS metadata (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """)
     start_equity = float(options["starting_balance_eur"])
     start_cash = float(options.get("starting_cash_eur", 0.0))
     start_btc = float(options.get("starting_btc", 0.0))
     start_entry = float(options.get("starting_entry_price_eur", 0.0))
+    reset_id = str(options.get("portfolio_reset_id") or "")
+    if reset_id == PORTFOLIO_RESET_ID:
+        # The approved reset is authoritative even when Supervisor retains
+        # options from an older app version during an upgrade.
+        start_equity, start_cash, start_btc, start_entry = 100.0, 100.0, 0.0, 0.0
     row = conn.execute("SELECT * FROM account WHERE id=1").fetchone()
 
     def backup_existing_state():
@@ -175,54 +188,35 @@ def db_connect(options):
         )
         if start_btc > 0:
             save_entry_price(start_entry, options.get("starting_position_opened_at") or utc_now())
+        if options.get("portfolio_reset_id"):
+            conn.execute(
+                "INSERT INTO metadata(key,value) VALUES('portfolio_reset_id',?)",
+                (str(options["portfolio_reset_id"]),),
+            )
         LOG.info("Initialized paper account with %.8f BTC and EUR %.2f cash.", start_btc, start_cash)
-    elif (
-        # Version 0.1.5 seeded the original €28.93 cash account, then the
-        # first cycle immediately stop-sold the seeded BTC. Recognize only
-        # that exact one-SELL migration outcome; preserve a full backup first.
-        abs(float(row["cash_eur"]) - 25.96) < 0.10
-        and abs(float(row["btc"])) < 0.0000000001
-        and abs(float(row["initial_eur"]) - 28.93) < 0.000001
-        and conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 1
-        and conn.execute("SELECT side FROM trades ORDER BY id DESC LIMIT 1").fetchone()[0] == "SELL"
-    ):
-        backup_existing_state()
-        # Use the exact snapshot approved for this one-time recovery. Supervisor may
-        # retain older app options across upgrades, so do not rely on stale option values.
-        recovery_cash = 0.0
-        recovery_btc = 0.00065007
-        recovery_equity = 26.15
-        recovery_entry = 40226.44
-        recovery_opened_at = "2026-12-16T18:43:00+01:00"
-        conn.execute(
-            "UPDATE account SET cash_eur=?, btc=?, initial_eur=?, updated_at=? WHERE id=1",
-            (recovery_cash, recovery_btc, recovery_equity, utc_now()),
-        )
-        save_entry_price(recovery_entry, recovery_opened_at)
-        # Reset the paper measurement period; the prior automatic SELL is preserved in the backup.
-        conn.execute("DELETE FROM trades")
-        conn.execute("DELETE FROM snapshots")
-        LOG.warning(
-            "Reset paper account from the version 0.1.5 initial stop-loss to the new Coinmerce snapshot: %.8f BTC, EUR %.2f equity.",
-            recovery_btc, recovery_equity
-        )
-    elif (
-        abs(float(row["cash_eur"]) - start_equity) < 0.000001
-        and abs(float(row["btc"])) < 0.0000000001
-        and abs(float(row["initial_eur"]) - start_equity) < 0.000001
-        and conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0] == 0
+    applied_reset = conn.execute(
+        "SELECT value FROM metadata WHERE key='portfolio_reset_id'"
+    ).fetchone()
+    if row is not None and reset_id and (
+        applied_reset is None or applied_reset["value"] != reset_id
     ):
         backup_existing_state()
         conn.execute(
             "UPDATE account SET cash_eur=?, btc=?, initial_eur=?, updated_at=? WHERE id=1",
             (start_cash, start_btc, start_equity, utc_now()),
         )
-        if start_btc > 0:
-            save_entry_price(start_entry, options.get("starting_position_opened_at") or utc_now())
-        else:
-            clear_entry_price()
+        conn.execute("DELETE FROM trades")
         conn.execute("DELETE FROM snapshots")
-        LOG.warning("Migrated untouched default paper account to configured BTC opening position.")
+        conn.execute(
+            "INSERT INTO metadata(key,value) VALUES('portfolio_reset_id',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (reset_id,),
+        )
+        clear_entry_price()
+        LOG.warning(
+            "Reset paper portfolio once (%s): %.8f BTC, EUR %.2f cash.",
+            reset_id, start_btc, start_cash
+        )
     conn.commit()
     return conn
 
@@ -314,7 +308,58 @@ def indicators(candles):
     }
 
 
-def decide(four_hour, daily, account, options, last_candle_time):
+def determine_regime(four_hour, daily):
+    """Classify the market using daily trend and 4-hour confirmation."""
+    daily_bullish = daily["close"] > daily["ema200"] and daily["ema50"] > daily["ema200"]
+    daily_bearish = daily["close"] < daily["ema200"] and daily["ema50"] < daily["ema200"]
+    momentum_bullish = (
+        four_hour["ema20"] > four_hour["ema50"]
+        and four_hour.get("macd_signal") is not None
+        and four_hour["macd"] > four_hour["macd_signal"]
+    )
+    momentum_bearish = (
+        four_hour["ema20"] < four_hour["ema50"]
+        and four_hour.get("macd_signal") is not None
+        and four_hour["macd"] < four_hour["macd_signal"]
+    )
+    if daily_bullish and momentum_bullish:
+        return "bullish", "Dagtrend boven EMA200 met bevestigde 4-uurs opwaartse momentum."
+    if daily_bearish or (momentum_bearish and daily["close"] < daily["ema200"]):
+        return "bearish", "Neerwaartse trend bevestigd; long-only strategie blijft in cash."
+    return "neutral", "Geen voldoende bevestigde opwaartse of neerwaartse trend."
+
+
+def evaluate_filters(four_hour, daily, account):
+    """Return regime predicates and risk predicates used by the strategy."""
+    regime, regime_reason = determine_regime(four_hour, daily)
+    rsi_value = four_hour.get("rsi14")
+    filters = {
+        "daily_close_above_ema200": daily["close"] > daily["ema200"],
+        "daily_ema50_above_ema200": daily["ema50"] > daily["ema200"],
+        "ema20_above_ema50": four_hour["ema20"] > four_hour["ema50"],
+        "macd_above_signal": (
+            four_hour.get("macd_signal") is not None
+            and four_hour["macd"] > four_hour["macd_signal"]
+        ),
+        "rsi_in_entry_range": rsi_value is not None and 45 <= rsi_value <= 70,
+        "has_cash_for_buy": float(account["cash_eur"]) > 1,
+        "has_btc_for_sell": float(account["btc"]) > 0,
+        "regime_bullish": regime == "bullish",
+        "regime_bearish": regime == "bearish",
+        "regime_neutral": regime == "neutral",
+    }
+    filters["regime"] = regime
+    filters["regime_reason"] = regime_reason
+    filters["entry_confirmed"] = (
+        filters["regime_bullish"]
+        and filters["ema20_above_ema50"]
+        and filters["macd_above_signal"]
+        and filters["rsi_in_entry_range"]
+    )
+    return filters
+
+
+def decide(four_hour, daily, account, options, last_candle_time=None):
     filters = evaluate_filters(four_hour, daily, account)
     position = filters["has_btc_for_sell"]
     cash = float(account["cash_eur"])
@@ -324,58 +369,39 @@ def decide(four_hour, daily, account, options, last_candle_time):
     if position:
         price = four_hour["close"]
         entry = account_entry_price()
-        # The entry price is stored separately in the state file.
         if entry and price <= entry * (1.0 - stop):
-            return "SELL", "Stop-loss geraakt op basis van de ingestelde paper-drempel."
+            return "SELL", f"SELL stop-loss: prijs {price:.2f} <= {entry * (1.0 - stop):.2f}."
         if entry and price >= entry * (1.0 + target):
-            return "SELL", "Winstdoel geraakt op basis van de ingestelde paper-drempel."
-        if four_hour["ema20"] < four_hour["ema50"] and four_hour["macd"] < four_hour["macd_signal"]:
-            return "SELL", "4-uurs momentum/trend is neerwaarts gedraaid."
-        return "HOLD", "Positie open; geen verkoopsignaal."
+            return "SELL", f"SELL take-profit: prijs {price:.2f} >= {entry * (1.0 + target):.2f}."
+        if filters["regime"] == "bearish":
+            return "SELL", f"SELL trendomslag: regime bearish. {filters['regime_reason']}"
+        if filters["ema20_above_ema50"] is False and filters["macd_above_signal"] is False:
+            return "SELL", "SELL momentumomslag: EMA20 onder EMA50 en MACD onder signaallijn."
+        return "HOLD", f"HOLD positie: regime {filters['regime']}; exitvoorwaarden niet geraakt."
 
-    if filters["daily_trend_ok"] and filters["four_hour_momentum_ok"] and cash > 1:
-        return "BUY", "Dagtrend positief en 4-uurs momentum bevestigd."
+    if filters["entry_confirmed"] and cash > 1:
+        return "BUY", (
+            "BUY bevestigd: regime bullish, EMA20 boven EMA50, MACD boven signaallijn "
+            f"en RSI {four_hour['rsi14']:.1f} binnen 45-70."
+        )
     if cash <= 1:
-        return "HOLD", "Onvoldoende cash beschikbaar voor een paper BUY."
-    return "HOLD", "Geen volledige combinatie van trend- en momentumfilters."
-
-
-def evaluate_filters(four_hour, daily, account):
-    """Return every strategy predicate used to decide whether to trade."""
-    rsi_value = four_hour.get("rsi14")
-    macd_signal = four_hour.get("macd_signal")
-    filters = {
-        "daily_close_above_ema200": daily["close"] > daily["ema200"],
-        "daily_ema50_above_ema200": daily["ema50"] > daily["ema200"],
-        "ema20_above_ema50": four_hour["ema20"] > four_hour["ema50"],
-        "macd_above_signal": (
-            macd_signal is not None and four_hour["macd"] > macd_signal
-        ),
-        "rsi_in_buy_range": rsi_value is not None and 50 <= rsi_value <= 68,
-        "has_cash_for_buy": float(account["cash_eur"]) > 1,
-        "has_btc_for_sell": float(account["btc"]) > 0,
-    }
-    filters["daily_trend_ok"] = (
-        filters["daily_close_above_ema200"]
-        and filters["daily_ema50_above_ema200"]
-    )
-    filters["four_hour_momentum_ok"] = (
-        filters["ema20_above_ema50"]
-        and filters["macd_above_signal"]
-        and filters["rsi_in_buy_range"]
-    )
-    return filters
+        return "HOLD", "HOLD: onvoldoende cash beschikbaar voor een paper BUY."
+    if filters["regime"] == "bearish":
+        return "HOLD", f"HOLD cash: regime bearish; geen nieuwe long toegestaan. {filters['regime_reason']}"
+    if filters["regime"] == "neutral":
+        return "HOLD", f"HOLD cash: regime neutraal; onvoldoende trendbevestiging. {filters['regime_reason']}"
+    return "HOLD", "HOLD bullish regime maar instapbevestiging ontbreekt."
 
 
 def filter_diagnostics(filters, signal, decision_reason):
-    """Build stable, structured explanations without changing strategy rules."""
+    """Build structured explanations for regime, entry and exit decisions."""
     failed = []
     labels = {
         "daily_close_above_ema200": "Dagkoers boven EMA200",
         "daily_ema50_above_ema200": "Dag EMA50 boven EMA200",
         "ema20_above_ema50": "4-uurs EMA20 boven EMA50",
         "macd_above_signal": "MACD boven signaallijn",
-        "rsi_in_buy_range": "RSI binnen koopbereik",
+        "rsi_in_entry_range": "RSI binnen instapbereik",
         "has_cash_for_buy": "Cash beschikbaar",
         "has_btc_for_sell": "BTC beschikbaar",
     }
@@ -386,7 +412,7 @@ def filter_diagnostics(filters, signal, decision_reason):
         reason_code = "buy_confirmed"
     elif signal == "SELL":
         reason_code = "sell_confirmed"
-    elif decision_reason == "Positie open; geen verkoopsignaal.":
+    elif decision_reason.startswith("HOLD positie"):
         reason_code = "hold_position_open"
         failed = []
     elif not filters["has_cash_for_buy"] and not filters["has_btc_for_sell"]:
@@ -397,6 +423,8 @@ def filter_diagnostics(filters, signal, decision_reason):
         reason_code = "hold_strategy_filters"
     return {
         "reason_code": reason_code,
+        "regime": filters["regime"],
+        "regime_reason": filters["regime_reason"],
         "failed_filters": failed,
         "all_filters": filters,
     }
@@ -524,11 +552,15 @@ def run_cycle(conn, options):
         "last_error_at": None, "data_valid": True,
         "data_age_seconds": data_age_seconds,
         "pair": "BTC/EUR", "price_eur": round(price, 2), "signal": signal, "reason": reason,
+        "strategy": "regime_long_cash",
+        "market_regime": filters["regime"],
+        "regime_reason": filters["regime_reason"],
         "signal_filters": {
-            "daily_trend_ok": filters["daily_trend_ok"],
-            "four_hour_momentum_ok": filters["four_hour_momentum_ok"],
+            "daily_trend_ok": filters["daily_close_above_ema200"] and filters["daily_ema50_above_ema200"],
+            "four_hour_momentum_ok": filters["ema20_above_ema50"] and filters["macd_above_signal"],
             "has_cash_for_buy": filters["has_cash_for_buy"],
             "has_btc_for_sell": filters["has_btc_for_sell"],
+            "entry_confirmed": filters["entry_confirmed"],
         },
         "filter_diagnostics": diagnostics,
         "four_hour": {"close": round(ind_4h["close"], 2), "ema20": round(ind_4h["ema20"], 2),
@@ -544,7 +576,9 @@ def run_cycle(conn, options):
         "last_signal_reason": last_signal["reason"] if last_signal else None,
         "last_trade": dict(last_trade) if last_trade else None,
         "cash_eur": round(float(account["cash_eur"]), 2), "btc": round(float(account["btc"]), 10),
+        "position": "long" if float(account["btc"]) > 0 else "cash",
         "equity_eur": round(equity, 2), "pnl_eur": round(pnl, 2), "pnl_percent": round(pnl_pct, 2),
+        "total_pnl_eur": round(pnl, 2),
         "paper_trading": bool(options.get("paper_trading_enabled", True)),
         "poll_seconds": max(60, int(options.get("poll_seconds", 300))),
         "closed_4h_candle_opened_at": datetime.fromtimestamp(
@@ -590,7 +624,7 @@ def main():
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    LOG.info("Starting BTC Trading Engine v0.1.8 (PAPER TRADING ONLY).")
+    LOG.info("Starting BTC Trading Engine v0.2.0 (REGIME LONG/CASH, PAPER TRADING ONLY).")
     options = load_options()
     conn = db_connect(options)
     start_status_server()
