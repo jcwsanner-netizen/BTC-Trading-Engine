@@ -570,7 +570,10 @@ def run_cycle(conn, options):
                       "macd_signal": round(ind_4h["macd_signal"], 4) if ind_4h["macd_signal"] is not None else None},
         "daily": {"close": round(ind_1d["close"], 2), "ema50": round(ind_1d["ema50"], 2),
                   "ema200": round(ind_1d["ema200"], 2),
-                  "trend_ok": bool(filters["daily_trend_ok"])},
+                  "trend_ok": bool(
+                      filters["daily_close_above_ema200"]
+                      and filters["daily_ema50_above_ema200"]
+                  )},
         "last_signal_at": last_signal["timestamp"] if last_signal else None,
         "last_signal": last_signal["signal"] if last_signal else None,
         "last_signal_reason": last_signal["reason"] if last_signal else None,
